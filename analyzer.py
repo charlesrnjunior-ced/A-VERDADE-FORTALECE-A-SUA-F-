@@ -15,26 +15,47 @@ def get_client() -> Groq:
     return Groq(api_key=api_key)
 
 
-def _listar_modelos_candidatos(client: Groq, apenas_visao: bool = False) -> list[str]:
-    """Lista todos os modelos utilizáveis da conta Groq em ordem de prioridade."""
-    modelos_api = client.models.list().data
-    ignorar = ("whisper", "guard", "tts", "safeguard", "orpheus")
-    ids = [
-        m.id for m in modelos_api
-        if getattr(m, "active", True) and not any(x in m.id.lower() for x in ignorar)
-    ]
+def _extrair_id_modelo(item) -> str:
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        return item.get("id", "")
+    return getattr(item, "id", "")
 
-    if not ids:
-        raise RuntimeError(
-            "Nenhum modelo ativo na sua conta Groq. Verifique em console.groq.com/settings/limits."
-        )
+
+def _listar_modelos_candidatos(client: Groq, apenas_visao: bool = False) -> list[str]:
+    """Lista modelos ativos da conta Groq em ordem de prioridade, suportando objetos ou strings."""
+    try:
+        resposta = client.models.list()
+        lista_bruta = getattr(resposta, "data", resposta) or []
+    except Exception:
+        lista_bruta = []
+
+    ignorar = ("whisper", "guard", "tts", "safeguard", "orpheus")
+    ids = []
+    for m in lista_bruta:
+        ativo = True if isinstance(m, str) else getattr(m, "active", True)
+        mid = _extrair_id_modelo(m)
+        if mid and ativo and not any(x in mid.lower() for x in ignorar):
+            ids.append(mid)
 
     if apenas_visao:
-        visao = [m for m in ids if any(k in m.id.lower() for k in ("scout", "maverick", "vision"))]
-        outros = [m for m in ids if m not in visao]
-        return visao + outros
+        preferidos_visao = [
+            "meta-llama/llama-4-scout-17b-16e-instruct",
+            "meta-llama/llama-4-maverick-17b-128e-instruct",
+            "llama-3.2-90b-vision-preview",
+            "llama-3.2-11b-vision-preview",
+        ]
+        if ids:
+            visao_conta = [m for m in ids if any(k in m.lower() for k in ("scout", "maverick", "vision"))]
+            ordenados = [p for p in preferidos_visao if p in visao_conta]
+            restantes = [m for m in visao_conta if m not in ordenados]
+            combinados = ordenados + restantes
+            if combinados:
+                return combinados
+        return preferidos_visao
 
-    preferidos = [
+    preferidos_texto = [
         "llama-3.1-8b-instant",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
@@ -42,7 +63,10 @@ def _listar_modelos_candidatos(client: Groq, apenas_visao: bool = False) -> list
         "meta-llama/llama-4-scout-17b-16e-instruct",
         "llama-3.3-70b-versatile",
     ]
-    ordenados = [p for p in preferidos if p in ids]
+    if not ids:
+        return preferidos_texto
+
+    ordenados = [p for p in preferidos_texto if p in ids]
     restantes = [m for m in ids if m not in ordenados]
     return ordenados + restantes
 
@@ -120,7 +144,7 @@ def _executar_com_fallback(client: Groq, candidatos: list[str], messages: list[d
         except Exception as e:
             ultimo_erro = e
             continue
-    raise RuntimeError(f"Nenhum modelo da conta Groq conseguiu processar a requisição. Último erro: {ultimo_erro}")
+    raise RuntimeError(f"Nenhum modelo disponível conseguiu processar a análise. Detalhe: {ultimo_erro}")
 
 
 def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
@@ -139,7 +163,7 @@ def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
     return _executar_com_fallback(client, candidatos, messages)
 
 
-def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]:
+def extrair_quadros_video(caminho_video: str, max_quadros: int = 3) -> list[str]:
     captura = cv2.VideoCapture(caminho_video)
     total_quadros = int(captura.get(cv2.CAP_PROP_FRAME_COUNT))
 
@@ -158,10 +182,10 @@ def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]
         sucesso, frame = captura.read()
         if sucesso:
             altura, largura = frame.shape[:2]
-            if largura > 768:
-                nova_altura = int(altura * (768 / largura))
-                frame = cv2.resize(frame, (768, nova_altura))
-            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            if largura > 640:
+                nova_altura = int(altura * (640 / largura))
+                frame = cv2.resize(frame, (640, nova_altura))
+            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             if ok:
                 b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
                 quadros_base64.append(b64)
@@ -173,7 +197,7 @@ def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]
 def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
     client = get_client()
     candidatos = _listar_modelos_candidatos(client, apenas_visao=True)
-    quadros_b64 = extrair_quadros_video(caminho_video, max_quadros=4)
+    quadros_b64 = extrair_quadros_video(caminho_video, max_quadros=3)
 
     texto_prompt = (
         f"Analise estes {len(quadros_b64)} quadros extraídos sequencialmente de um vídeo enviado "
