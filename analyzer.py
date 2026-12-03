@@ -15,38 +15,36 @@ def get_client() -> Groq:
     return Groq(api_key=api_key)
 
 
-def _selecionar_modelos_ativos(client: Groq) -> tuple[str, str]:
-    """Consulta a conta Groq e escolhe automaticamente modelos ativos para texto e visão."""
+def _listar_modelos_candidatos(client: Groq, apenas_visao: bool = False) -> list[str]:
+    """Lista todos os modelos utilizáveis da conta Groq em ordem de prioridade."""
     modelos_api = client.models.list().data
-    ids_ativos = [
+    ignorar = ("whisper", "guard", "tts", "safeguard", "orpheus")
+    ids = [
         m.id for m in modelos_api
-        if getattr(m, "active", True)
-        and "whisper" not in m.id.lower()
-        and "guard" not in m.id.lower()
-        and "tts" not in m.id.lower()
+        if getattr(m, "active", True) and not any(x in m.id.lower() for x in ignorar)
     ]
 
-    if not ids_ativos:
-        raise RuntimeError("Nenhum modelo ativo encontrado na sua chave Groq.")
+    if not ids:
+        raise RuntimeError(
+            "Nenhum modelo ativo na sua conta Groq. Verifique em console.groq.com/settings/limits."
+        )
 
-    # Preferência para texto
-    preferidos_texto = [
-        "llama-3.3-70b-versatile",
+    if apenas_visao:
+        visao = [m for m in ids if any(k in m.id.lower() for k in ("scout", "maverick", "vision"))]
+        outros = [m for m in ids if m not in visao]
+        return visao + outros
+
+    preferidos = [
         "llama-3.1-8b-instant",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
         "qwen/qwen3-32b",
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "llama-3.3-70b-versatile",
     ]
-    modelo_texto = next((p for p in preferidos_texto if p in ids_ativos), ids_ativos[0])
-
-    # Preferência para visão (quadros de vídeo)
-    modelos_visao = [
-        m for m in ids_ativos
-        if "scout" in m.id.lower() or "maverick" in m.id.lower() or "vision" in m.id.lower()
-    ]
-    modelo_visao = modelos_visao[0] if modelos_visao else modelo_texto
-
-    return modelo_texto, modelo_visao
+    ordenados = [p for p in preferidos if p in ids]
+    restantes = [m for m in ids if m not in ordenados]
+    return ordenados + restantes
 
 
 SYSTEM_PROMPT_TEXTO = """
@@ -61,7 +59,7 @@ Avalie especificamente:
    - Falsas profecias ou falas fabricadas atribuídas a pastores, padres ou líderes religiosos.
    - Montagens ou distorções de falas de candidatos sobre fé, família e valores.
 
-Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura:
+Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura (sem texto fora do JSON):
 {
   "veredito": "VERDADEIRO" | "FALSO" | "ENGANOSO / FORA DE CONTEXTO" | "SEM COMPROVAÇÃO",
   "nivel_risco": 0,
@@ -82,7 +80,7 @@ Analise os quadros extraídos deste vídeo observando:
 4. Textos, legendas ou símbolos distorcidos ao fundo (faixas de igreja, Bíblias, bandeiras do Brasil).
 5. Sinais de clonagem de voz/lip-sync ou descontextualização de vídeos antigos.
 
-Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura:
+Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura (sem texto fora do JSON):
 {
   "classificacao": "PROVÁVEL VÍDEO GERADO POR IA" | "SINAIS DE MANIPULAÇÃO / EDIÇÃO" | "APARENTEMENTE AUTÊNTICO",
   "probabilidade_ia": 0,
@@ -109,26 +107,36 @@ def _extrair_json(texto_resposta: str) -> dict:
     return json.loads(texto_limpo.strip())
 
 
+def _executar_com_fallback(client: Groq, candidatos: list[str], messages: list[dict]) -> dict:
+    ultimo_erro = None
+    for modelo in candidatos:
+        try:
+            response = client.chat.completions.create(
+                model=modelo,
+                messages=messages,
+                temperature=0.2,
+            )
+            return _extrair_json(response.choices[0].message.content)
+        except Exception as e:
+            ultimo_erro = e
+            continue
+    raise RuntimeError(f"Nenhum modelo da conta Groq conseguiu processar a requisição. Último erro: {ultimo_erro}")
+
+
 def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
     client = get_client()
-    modelo_texto, _ = _selecionar_modelos_ativos(client)
+    candidatos = _listar_modelos_candidatos(client, apenas_visao=False)
 
     prompt_usuario = "Analise o seguinte conteúdo:\n\n"
     if url.strip():
         prompt_usuario += f"URL informada: {url.strip()}\n\n"
     prompt_usuario += f"Texto/Artigo:\n{conteudo.strip()[:6000]}"
 
-    response = client.chat.completions.create(
-        model=modelo_texto,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT_TEXTO},
-            {"role": "user", "content": prompt_usuario},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.2,
-    )
-
-    return _extrair_json(response.choices[0].message.content)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT_TEXTO},
+        {"role": "user", "content": prompt_usuario},
+    ]
+    return _executar_com_fallback(client, candidatos, messages)
 
 
 def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]:
@@ -164,7 +172,7 @@ def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]
 
 def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
     client = get_client()
-    _, modelo_visao = _selecionar_modelos_ativos(client)
+    candidatos = _listar_modelos_candidatos(client, apenas_visao=True)
     quadros_b64 = extrair_quadros_video(caminho_video, max_quadros=4)
 
     texto_prompt = (
@@ -181,14 +189,8 @@ def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
             "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
         })
 
-    response = client.chat.completions.create(
-        model=modelo_visao,
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT_VIDEO},
-            {"role": "user", "content": conteudo_multimodal},
-        ],
-        response_format={"type": "json_object"},
-        temperature=0.2,
-    )
-
-    return _extrair_json(response.choices[0].message.content)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT_VIDEO},
+        {"role": "user", "content": conteudo_multimodal},
+    ]
+    return _executar_com_fallback(client, candidatos, messages)
