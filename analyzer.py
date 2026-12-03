@@ -1,17 +1,22 @@
 import os
 import json
+import base64
 import cv2
-from google import genai
-from google.genai import types
+from groq import Groq
 from dotenv import load_dotenv
 
 load_dotenv()
 
-def get_client():
-    api_key = os.getenv("GEMINI_API_KEY")
+MODELO_TEXTO = "llama-3.3-70b-versatile"
+MODELO_VISAO = "meta-llama/llama-4-scout-17b-16e-instruct"
+
+
+def get_client() -> Groq:
+    api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise ValueError("A variável de ambiente GEMINI_API_KEY não está configurada.")
-    return genai.Client(api_key=api_key)
+        raise ValueError("A variável de ambiente GROQ_API_KEY não está configurada no Render.")
+    return Groq(api_key=api_key)
+
 
 SYSTEM_PROMPT_TEXTO = """
 Você é um especialista brasileiro em checagem de fatos (fact-checking), análise do discurso político-religioso e desinformação nas eleições presidenciais do Brasil de 2022.
@@ -58,33 +63,38 @@ Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura:
 """
 
 
+def _extrair_json(texto_resposta: str) -> dict:
+    texto_limpo = (texto_resposta or "").strip()
+    if texto_limpo.startswith("```json"):
+        texto_limpo = texto_limpo[7:]
+    elif texto_limpo.startswith("```"):
+        texto_limpo = texto_limpo[3:]
+    if texto_limpo.endswith("```"):
+        texto_limpo = texto_limpo[:-3]
+    return json.loads(texto_limpo.strip())
+
+
 def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
     client = get_client()
     prompt_usuario = "Analise o seguinte conteúdo:\n\n"
-    if url:
-        prompt_usuario += f"URL informada: {url}\n\n"
-    prompt_usuario += f"Texto/Artigo:\n{conteudo}"
+    if url.strip():
+        prompt_usuario += f"URL informada: {url.strip()}\n\n"
+    prompt_usuario += f"Texto/Artigo:\n{conteudo.strip()[:6000]}"
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt_usuario,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT_TEXTO,
-            tools=[{"google_search": {}}],
-            temperature=0.2,
-        ),
+    response = client.chat.completions.create(
+        model=MODELO_TEXTO,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT_TEXTO},
+            {"role": "user", "content": prompt_usuario},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0.2,
     )
 
-    texto_limpo = response.text.strip()
-    if texto_limpo.startswith("```json"):
-        texto_limpo = texto_limpo[7:-3].strip()
-    elif texto_limpo.startswith("```"):
-        texto_limpo = texto_limpo[3:-3].strip()
-
-    return json.loads(texto_limpo)
+    return _extrair_json(response.choices[0].message.content)
 
 
-def extrair_quadros_video(caminho_video: str, max_quadros: int = 6) -> list[bytes]:
+def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]:
     captura = cv2.VideoCapture(caminho_video)
     total_quadros = int(captura.get(cv2.CAP_PROP_FRAME_COUNT))
 
@@ -93,7 +103,7 @@ def extrair_quadros_video(caminho_video: str, max_quadros: int = 6) -> list[byte
         raise ValueError("Não foi possível ler os quadros do vídeo enviado.")
 
     intervalo = max(1, total_quadros // max_quadros)
-    quadros_bytes = []
+    quadros_base64 = []
 
     for i in range(max_quadros):
         posicao = i * intervalo
@@ -103,43 +113,44 @@ def extrair_quadros_video(caminho_video: str, max_quadros: int = 6) -> list[byte
         sucesso, frame = captura.read()
         if sucesso:
             altura, largura = frame.shape[:2]
-            if largura > 1024:
-                nova_altura = int(altura * (1024 / largura))
-                frame = cv2.resize(frame, (1024, nova_altura))
-            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if largura > 768:
+                nova_altura = int(altura * (768 / largura))
+                frame = cv2.resize(frame, (768, nova_altura))
+            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
             if ok:
-                quadros_bytes.append(buffer.tobytes())
+                b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
+                quadros_base64.append(b64)
 
     captura.release()
-    return quadros_bytes
+    return quadros_base64
 
 
 def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
     client = get_client()
-    quadros = extrair_quadros_video(caminho_video, max_quadros=6)
+    quadros_b64 = extrair_quadros_video(caminho_video, max_quadros=4)
 
-    partes = [
-        f"Analise estes {len(quadros)} quadros extraídos sequencialmente de um vídeo enviado para verificação de geração por IA/deepfake."
-    ]
-    if contexto_usuario:
-        partes.append(f"Contexto informado pelo usuário sobre onde recebeu o vídeo: {contexto_usuario}")
+    texto_prompt = (
+        f"Analise estes {len(quadros_b64)} quadros extraídos sequencialmente de um vídeo enviado "
+        "para verificação de geração por IA/deepfake."
+    )
+    if contexto_usuario.strip():
+        texto_prompt += f"\nContexto informado pelo usuário sobre onde recebeu o vídeo: {contexto_usuario.strip()[:300]}"
 
-    for q_bytes in quadros:
-        partes.append(types.Part.from_bytes(data=q_bytes, mime_type="image/jpeg"))
+    conteudo_multimodal = [{"type": "text", "text": texto_prompt}]
+    for b64 in quadros_b64:
+        conteudo_multimodal.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
+        })
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=partes,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT_VIDEO,
-            temperature=0.2,
-        ),
+    response = client.chat.completions.create(
+        model=MODELO_VISAO,
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT_VIDEO},
+            {"role": "user", "content": conteudo_multimodal},
+        ],
+        response_format={"type": "json_object"},
+        temperature=0.2,
     )
 
-    texto_limpo = response.text.strip()
-    if texto_limpo.startswith("```json"):
-        texto_limpo = texto_limpo[7:-3].strip()
-    elif texto_limpo.startswith("```"):
-        texto_limpo = texto_limpo[3:-3].strip()
-
-    return json.loads(texto_limpo)
+    return _extrair_json(response.choices[0].message.content)
