@@ -7,15 +7,46 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-MODELO_TEXTO = "llama-3.3-70b-versatile"
-MODELO_VISAO = "meta-llama/llama-4-scout-17b-16e-instruct"
-
 
 def get_client() -> Groq:
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
         raise ValueError("A variável de ambiente GROQ_API_KEY não está configurada no Render.")
     return Groq(api_key=api_key)
+
+
+def _selecionar_modelos_ativos(client: Groq) -> tuple[str, str]:
+    """Consulta a conta Groq e escolhe automaticamente modelos ativos para texto e visão."""
+    modelos_api = client.models.list().data
+    ids_ativos = [
+        m.id for m in modelos_api
+        if getattr(m, "active", True)
+        and "whisper" not in m.id.lower()
+        and "guard" not in m.id.lower()
+        and "tts" not in m.id.lower()
+    ]
+
+    if not ids_ativos:
+        raise RuntimeError("Nenhum modelo ativo encontrado na sua chave Groq.")
+
+    # Preferência para texto
+    preferidos_texto = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3-32b",
+    ]
+    modelo_texto = next((p for p in preferidos_texto if p in ids_ativos), ids_ativos[0])
+
+    # Preferência para visão (quadros de vídeo)
+    modelos_visao = [
+        m for m in ids_ativos
+        if "scout" in m.id.lower() or "maverick" in m.id.lower() or "vision" in m.id.lower()
+    ]
+    modelo_visao = modelos_visao[0] if modelos_visao else modelo_texto
+
+    return modelo_texto, modelo_visao
 
 
 SYSTEM_PROMPT_TEXTO = """
@@ -71,18 +102,24 @@ def _extrair_json(texto_resposta: str) -> dict:
         texto_limpo = texto_limpo[3:]
     if texto_limpo.endswith("```"):
         texto_limpo = texto_limpo[:-3]
+    inicio = texto_limpo.find("{")
+    fim = texto_limpo.rfind("}")
+    if inicio != -1 and fim != -1:
+        texto_limpo = texto_limpo[inicio:fim + 1]
     return json.loads(texto_limpo.strip())
 
 
 def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
     client = get_client()
+    modelo_texto, _ = _selecionar_modelos_ativos(client)
+
     prompt_usuario = "Analise o seguinte conteúdo:\n\n"
     if url.strip():
         prompt_usuario += f"URL informada: {url.strip()}\n\n"
     prompt_usuario += f"Texto/Artigo:\n{conteudo.strip()[:6000]}"
 
     response = client.chat.completions.create(
-        model=MODELO_TEXTO,
+        model=modelo_texto,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT_TEXTO},
             {"role": "user", "content": prompt_usuario},
@@ -127,6 +164,7 @@ def extrair_quadros_video(caminho_video: str, max_quadros: int = 4) -> list[str]
 
 def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
     client = get_client()
+    _, modelo_visao = _selecionar_modelos_ativos(client)
     quadros_b64 = extrair_quadros_video(caminho_video, max_quadros=4)
 
     texto_prompt = (
@@ -144,7 +182,7 @@ def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
         })
 
     response = client.chat.completions.create(
-        model=MODELO_VISAO,
+        model=modelo_visao,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT_VIDEO},
             {"role": "user", "content": conteudo_multimodal},
