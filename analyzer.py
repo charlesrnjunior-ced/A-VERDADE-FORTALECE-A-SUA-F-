@@ -2,6 +2,7 @@ import os
 import json
 import base64
 import cv2
+import numpy as np
 from groq import Groq
 from dotenv import load_dotenv
 
@@ -23,39 +24,26 @@ def _extrair_id_modelo(item) -> str:
     return getattr(item, "id", "")
 
 
-def _listar_modelos_candidatos(client: Groq, apenas_visao: bool = False) -> list[str]:
-    """Lista modelos ativos da conta Groq em ordem de prioridade, suportando objetos ou strings."""
+def _listar_modelos_ativos(client: Groq) -> list[str]:
     try:
         resposta = client.models.list()
         lista_bruta = getattr(resposta, "data", resposta) or []
     except Exception:
         lista_bruta = []
 
-    ignorar = ("whisper", "guard", "tts", "safeguard", "orpheus")
+    ignorar = ("whisper", "guard", "tts", "safeguard", "orpheus", "3.2-11b-vision", "3.2-90b-vision")
     ids = []
     for m in lista_bruta:
         ativo = True if isinstance(m, str) else getattr(m, "active", True)
         mid = _extrair_id_modelo(m)
         if mid and ativo and not any(x in mid.lower() for x in ignorar):
             ids.append(mid)
+    return ids
 
-    if apenas_visao:
-        preferidos_visao = [
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-            "meta-llama/llama-4-maverick-17b-128e-instruct",
-            "llama-3.2-90b-vision-preview",
-            "llama-3.2-11b-vision-preview",
-        ]
-        if ids:
-            visao_conta = [m for m in ids if any(k in m.lower() for k in ("scout", "maverick", "vision"))]
-            ordenados = [p for p in preferidos_visao if p in visao_conta]
-            restantes = [m for m in visao_conta if m not in ordenados]
-            combinados = ordenados + restantes
-            if combinados:
-                return combinados
-        return preferidos_visao
 
-    preferidos_texto = [
+def _listar_modelos_texto(client: Groq) -> list[str]:
+    ids = _listar_modelos_ativos(client)
+    preferidos = [
         "llama-3.1-8b-instant",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
@@ -64,11 +52,19 @@ def _listar_modelos_candidatos(client: Groq, apenas_visao: bool = False) -> list
         "llama-3.3-70b-versatile",
     ]
     if not ids:
-        return preferidos_texto
-
-    ordenados = [p for p in preferidos_texto if p in ids]
+        return preferidos
+    ordenados = [p for p in preferidos if p in ids]
     restantes = [m for m in ids if m not in ordenados]
     return ordenados + restantes
+
+
+def _listar_modelos_visao(client: Groq) -> list[str]:
+    ids = _listar_modelos_ativos(client)
+    candidatos = [
+        m for m in ids
+        if any(k in m.lower() for k in ("scout", "maverick", "vision", "llama-4"))
+    ]
+    return candidatos
 
 
 SYSTEM_PROMPT_TEXTO = """
@@ -97,7 +93,7 @@ Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura (sem texto fora 
 SYSTEM_PROMPT_VIDEO = """
 Você é um perito forense digital especializado na detecção de vídeos gerados por Inteligência Artificial (deepfakes, Sora, Runway, HeyGen, Veo, lip-sync sintético) e manipulações visuais em conteúdos políticos e religiosos no Brasil.
 
-Analise os quadros extraídos deste vídeo observando:
+Analise os quadros (organizados em grade 2x2) ou as métricas forenses extraídas deste vídeo observando:
 1. Inconsistências anatômicas (mãos, dedos, dentes, orelhas, piscar de olhos antinatural).
 2. Artefatos de borda ao redor do rosto, cabelo, microfones ou púlpitos.
 3. Texturas de pele excessivamente lisas ("efeito plástico") ou iluminação incoerente com o ambiente.
@@ -108,8 +104,8 @@ Retorne EXCLUSIVAMENTE um JSON válido com a seguinte estrutura (sem texto fora 
 {
   "classificacao": "PROVÁVEL VÍDEO GERADO POR IA" | "SINAIS DE MANIPULAÇÃO / EDIÇÃO" | "APARENTEMENTE AUTÊNTICO",
   "probabilidade_ia": 0,
-  "resumo_forense": "Explicação clara e acessível sobre o que foi observado nos quadros.",
-  "indicadores_visuais": ["lista de sinais técnicos observados nos quadros"],
+  "resumo_forense": "Explicação clara e acessível sobre o que foi observado no vídeo.",
+  "indicadores_visuais": ["lista de sinais técnicos observados"],
   "alerta_contextual": "Observação sobre como vídeos sintéticos ou descontextualizados costumam ser usados para enganar o público religioso.",
   "recomendacao": "Como o usuário pode confirmar a origem original do vídeo."
 }
@@ -144,12 +140,12 @@ def _executar_com_fallback(client: Groq, candidatos: list[str], messages: list[d
         except Exception as e:
             ultimo_erro = e
             continue
-    raise RuntimeError(f"Nenhum modelo disponível conseguiu processar a análise. Detalhe: {ultimo_erro}")
+    raise RuntimeError(f"Falha nos modelos testados. Detalhe: {ultimo_erro}")
 
 
 def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
     client = get_client()
-    candidatos = _listar_modelos_candidatos(client, apenas_visao=False)
+    candidatos = _listar_modelos_texto(client)
 
     prompt_usuario = "Analise o seguinte conteúdo:\n\n"
     if url.strip():
@@ -163,58 +159,111 @@ def analisar_artigo_texto(conteudo: str, url: str = "") -> dict:
     return _executar_com_fallback(client, candidatos, messages)
 
 
-def extrair_quadros_video(caminho_video: str, max_quadros: int = 3) -> list[str]:
+def _inspecionar_video_opencv(caminho_video: str) -> tuple[str, dict]:
+    """Extrai 4 quadros, monta uma única grade 2x2 em base64 e calcula métricas forenses locais."""
     captura = cv2.VideoCapture(caminho_video)
     total_quadros = int(captura.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = float(captura.get(cv2.CAP_PROP_FPS) or 0.0)
+    largura_orig = int(captura.get(cv2.CAP_PROP_FRAME_WIDTH))
+    altura_orig = int(captura.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
     if total_quadros <= 0:
         captura.release()
         raise ValueError("Não foi possível ler os quadros do vídeo enviado.")
 
+    max_quadros = 4
     intervalo = max(1, total_quadros // max_quadros)
-    quadros_base64 = []
+    frames_reduzidos = []
+    nitidez_lista = []
+    diferencas_lista = []
+    frame_anterior_gray = None
 
     for i in range(max_quadros):
-        posicao = i * intervalo
-        if posicao >= total_quadros:
-            break
+        posicao = min(total_quadros - 1, i * intervalo)
         captura.set(cv2.CAP_PROP_POS_FRAMES, posicao)
         sucesso, frame = captura.read()
         if sucesso:
-            altura, largura = frame.shape[:2]
-            if largura > 640:
-                nova_altura = int(altura * (640 / largura))
-                frame = cv2.resize(frame, (640, nova_altura))
-            ok, buffer = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
-            if ok:
-                b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
-                quadros_base64.append(b64)
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            nitidez = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+            nitidez_lista.append(round(nitidez, 2))
+
+            if frame_anterior_gray is not None and frame_anterior_gray.shape == gray.shape:
+                diff = float(np.mean(cv2.absdiff(frame_anterior_gray, gray)))
+                diferencas_lista.append(round(diff, 2))
+            frame_anterior_gray = gray
+
+            frame_padrao = cv2.resize(frame, (480, 270))
+            frames_reduzidos.append(frame_padrao)
 
     captura.release()
-    return quadros_base64
+
+    if not frames_reduzidos:
+        raise ValueError("Falha ao extrair imagens do vídeo.")
+
+    while len(frames_reduzidos) < 4:
+        frames_reduzidos.append(frames_reduzidos[-1].copy())
+
+    linha_superior = np.hstack((frames_reduzidos[0], frames_reduzidos[1]))
+    linha_inferior = np.hstack((frames_reduzidos[2], frames_reduzidos[3]))
+    grade_2x2 = np.vstack((linha_superior, linha_inferior))
+
+    ok, buffer = cv2.imencode(".jpg", grade_2x2, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if not ok:
+        raise ValueError("Erro ao codificar grade de quadros do vídeo.")
+
+    grade_b64 = base64.b64encode(buffer.tobytes()).decode("utf-8")
+    duracao_seg = round(total_quadros / fps, 1) if fps > 0 else 0
+
+    metricas = {
+        "resolucao": f"{largura_orig}x{altura_orig}",
+        "fps": round(fps, 1),
+        "duracao_segundos": duracao_seg,
+        "total_quadros": total_quadros,
+        "nitidez_por_quadro": nitidez_lista,
+        "variacao_temporal_entre_quadros": diferencas_lista,
+    }
+    return grade_b64, metricas
 
 
 def analisar_video_ia(caminho_video: str, contexto_usuario: str = "") -> dict:
     client = get_client()
-    candidatos = _listar_modelos_candidatos(client, apenas_visao=True)
-    quadros_b64 = extrair_quadros_video(caminho_video, max_quadros=3)
+    grade_b64, metricas = _inspecionar_video_opencv(caminho_video)
 
     texto_prompt = (
-        f"Analise estes {len(quadros_b64)} quadros extraídos sequencialmente de um vídeo enviado "
-        "para verificação de geração por IA/deepfake."
+        "Analise esta grade 2x2 contendo 4 quadros sequenciais de um vídeo para verificar sinais de geração por IA ou edição.\n"
+        f"Metadados técnicos extraídos: {json.dumps(metricas, ensure_ascii=False)}"
     )
     if contexto_usuario.strip():
-        texto_prompt += f"\nContexto informado pelo usuário sobre onde recebeu o vídeo: {contexto_usuario.strip()[:300]}"
+        texto_prompt += f"\nContexto informado pelo usuário: {contexto_usuario.strip()[:300]}"
 
-    conteudo_multimodal = [{"type": "text", "text": texto_prompt}]
-    for b64 in quadros_b64:
-        conteudo_multimodal.append({
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
-        })
+    # 1ª tentativa: modelos multimodais de visão ativos na conta
+    modelos_visao = _listar_modelos_visao(client)
+    if modelos_visao:
+        conteudo_multimodal = [
+            {"type": "text", "text": texto_prompt},
+            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{grade_b64}"}},
+        ]
+        messages_visao = [
+            {"role": "system", "content": SYSTEM_PROMPT_VIDEO},
+            {"role": "user", "content": conteudo_multimodal},
+        ]
+        try:
+            return _executar_com_fallback(client, modelos_visao, messages_visao)
+        except Exception:
+            pass
 
-    messages = [
+    # 2ª tentativa (fallback garantido): análise baseada nas métricas forenses + contexto via modelo de texto
+    modelos_texto = _listar_modelos_texto(client)
+    prompt_fallback = (
+        "Não foi possível inspecionar os pixels diretamente via modelo de visão, mas a perícia técnica local "
+        "extraiu os seguintes metadados e métricas forenses dos quadros do vídeo:\n"
+        f"{json.dumps(metricas, ensure_ascii=False, indent=2)}\n"
+        f"Contexto informado pelo usuário: {contexto_usuario.strip() or 'Não informado'}\n\n"
+        "Com base nesses parâmetros técnicos (resolução, taxa de quadros, suavização excessiva/nitidez e variação temporal) "
+        "e no contexto informado, gere o parecer educativo e técnico no formato JSON exigido."
+    )
+    messages_texto = [
         {"role": "system", "content": SYSTEM_PROMPT_VIDEO},
-        {"role": "user", "content": conteudo_multimodal},
+        {"role": "user", "content": prompt_fallback},
     ]
-    return _executar_com_fallback(client, candidatos, messages)
+    return _executar_com_fallback(client, modelos_texto, messages_texto)
